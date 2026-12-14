@@ -1,0 +1,22 @@
+# Sensitive Google OAuth credentials (NEVER commit!)
+config/rclone.conf
+憑證.txt
+*client_secret*.json
+*credentials*.json
+*.secret*
+
+# Machine-local folder paths and sync history
+config/settings.json
+
+# Large rclone binary (downloaded automatically by setup_rclone.ps1)
+bin/rclone.exe
+bin/*.zip
+
+# Temporary folders & logs
+tmp_rclone/
+*.log
+
+# OS / Editor junk
+Thumbs.db
+desktop.ini
+.DS_Store

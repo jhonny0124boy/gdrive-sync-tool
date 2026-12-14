@@ -1,0 +1,25 @@
+{
+  "RemoteName": "gdrive",
+  "ActiveProfile": "計劃書",
+  "MaxDeleteLimit": 10,
+  "BackupLocalOnDownload": true,
+  "MaxFileSizeMB": 0,
+  "FilterPresets": {
+    "OfficeTemp": true,
+    "SystemJunk": true,
+    "Videos": false,
+    "DevDirs": false
+  },
+  "CustomFilters": "",
+  "Profiles": [
+    {
+      "Name": "計劃書",
+      "LocalPath": "",
+      "RemotePath": "計劃書",
+      "SyncMode": "upload",
+      "LastSyncTime": "",
+      "LastSyncMode": "",
+      "LastSyncMachine": ""
+    }
+  ]
+}

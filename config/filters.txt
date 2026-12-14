@@ -1,0 +1,6 @@
+- ~$*
+- *.tmp
+- *.bak
+- Thumbs.db
+- desktop.ini
+- .DS_Store
