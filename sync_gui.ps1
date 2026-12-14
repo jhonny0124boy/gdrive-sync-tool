@@ -4,6 +4,29 @@ try {
     Add-Type -AssemblyName PresentationCore
     Add-Type -AssemblyName WindowsBase
     Add-Type -AssemblyName System.Windows.Forms
+    if (-not ("GDriveSyncWin32.Win32WindowOwner" -as [type])) {
+        Add-Type -ReferencedAssemblies "System.Windows.Forms" -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace GDriveSyncWin32 {
+    public class Win32WindowOwner : IWin32Window {
+        private readonly IntPtr _handle;
+        public Win32WindowOwner(IntPtr handle) { _handle = handle; }
+        public IntPtr Handle { get { return _handle; } }
+    }
+    public static class NativeMethods {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+    }
+}
+"@
+    }
 } catch {
     [System.Windows.Forms.MessageBox]::Show(
         "無法載入 WPF 介面元件：$($_.Exception.Message)",
@@ -18,12 +41,18 @@ try {
 $script:MutexCreated = $false
 $script:AppMutex = New-Object System.Threading.Mutex($true, "Local\GDriveSyncTool_Portable_Mutex", [ref]$script:MutexCreated)
 if (-not $script:MutexCreated) {
-    [System.Windows.MessageBox]::Show(
-        "Google 雲端同步工具已經開啟中，請查看工作列視窗。",
-        "程式已開啟",
-        [System.Windows.MessageBoxButton]::OK,
-        [System.Windows.MessageBoxImage]::Information
-    ) | Out-Null
+    $hWnd = [GDriveSyncWin32.NativeMethods]::FindWindow($null, "Google 雲端同步工具")
+    if ($hWnd -ne [IntPtr]::Zero) {
+        [void][GDriveSyncWin32.NativeMethods]::ShowWindow($hWnd, 9)
+        [void][GDriveSyncWin32.NativeMethods]::SetForegroundWindow($hWnd)
+    } else {
+        [System.Windows.MessageBox]::Show(
+            "Google 雲端同步工具已經開啟中，請查看工作列視窗。",
+            "程式已開啟",
+            [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]::Information
+        ) | Out-Null
+    }
     exit 0
 }
 
@@ -95,6 +124,24 @@ try {
                 $Win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]::new($script:AppIconIco))
             } catch {}
         }
+    }
+
+    function Show-MsgBox {
+        param(
+            [string]$Message,
+            [string]$Title = "提示",
+            [System.Windows.MessageBoxButton]$Buttons = [System.Windows.MessageBoxButton]::OK,
+            [System.Windows.MessageBoxImage]$Icon = [System.Windows.MessageBoxImage]::Information,
+            [System.Windows.Window]$OwnerWindow = $null
+        )
+        $targetOwner = $OwnerWindow
+        if ($null -eq $targetOwner -and $null -ne $window -and $window.IsLoaded) {
+            $targetOwner = $window
+        }
+        if ($null -ne $targetOwner -and $targetOwner.IsLoaded) {
+            return [System.Windows.MessageBox]::Show($targetOwner, $Message, $Title, $Buttons, $Icon)
+        }
+        return [System.Windows.MessageBox]::Show($Message, $Title, $Buttons, $Icon)
     }
 
     function Cleanup-Toast {
@@ -464,7 +511,8 @@ try {
         param(
             [string]$Title,
             [string]$Prompt,
-            [string]$DefaultValue = ""
+            [string]$DefaultValue = "",
+            [System.Windows.Window]$OwnerWindow = $null
         )
         [xml]$inXml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -491,7 +539,7 @@ try {
 "@
         $reader = New-Object System.Xml.XmlNodeReader $inXml
         $dlg = [Windows.Markup.XamlReader]::Load($reader)
-        $dlg.Owner = $window
+        $dlg.Owner = if ($null -ne $OwnerWindow -and $OwnerWindow.IsLoaded) { $OwnerWindow } else { $window }
         Set-WindowIcon $dlg
         $lbl = $dlg.FindName("lblPrompt")
         $tb  = $dlg.FindName("txtInput")
@@ -576,22 +624,12 @@ try {
 
             if (([string]::IsNullOrWhiteSpace($cid) -and -not [string]::IsNullOrWhiteSpace($csec)) -or
                 (-not [string]::IsNullOrWhiteSpace($cid) -and [string]::IsNullOrWhiteSpace($csec))) {
-                [System.Windows.MessageBox]::Show(
-                    "「Client ID」與「Client Secret」需同時填寫，或同時留白。",
-                    "欄位不完整",
-                    [System.Windows.MessageBoxButton]::OK,
-                    [System.Windows.MessageBoxImage]::Warning
-                ) | Out-Null
+                Show-MsgBox -Message "「Client ID」與「Client Secret」需同時填寫，或同時留白。" -Title "欄位不完整" -Icon Warning -OwnerWindow $lDlg | Out-Null
                 return
             }
 
             if ($cid -match '[\s"''\x00-\x1F]' -or $csec -match '[\s"''\x00-\x1F]') {
-                [System.Windows.MessageBox]::Show(
-                    "Client ID 或 Client Secret 包含空白或無效字元，請重新檢查複製內容。",
-                    "格式錯誤",
-                    [System.Windows.MessageBoxButton]::OK,
-                    [System.Windows.MessageBoxImage]::Warning
-                ) | Out-Null
+                Show-MsgBox -Message "Client ID 或 Client Secret 包含空白或無效字元，請重新檢查複製內容。" -Title "格式錯誤" -Icon Warning -OwnerWindow $lDlg | Out-Null
                 return
             }
 
@@ -614,11 +652,11 @@ try {
         param([string]$InitialPath = "")
 
         if (-not (Test-RcloneIntegrity)) {
-            [System.Windows.MessageBox]::Show("rclone 核心完整性驗證失敗，無法瀏覽雲端資料夾。", "安全警告", "OK", "Error") | Out-Null
+            Show-MsgBox -Message "rclone 核心完整性驗證失敗，無法瀏覽雲端資料夾。" -Title "安全警告" -Icon Error | Out-Null
             return $null
         }
         if (-not (Test-GoogleAuth)) {
-            [System.Windows.MessageBox]::Show("尚未登入 Google 雲端帳號，請先點擊「登入 / 切換帳號」。", "尚未登入", "OK", "Warning") | Out-Null
+            Show-MsgBox -Message "尚未登入 Google 雲端帳號，請先點擊「登入 / 切換帳號」。" -Title "尚未登入" -Icon Warning | Out-Null
             return $null
         }
 
@@ -867,10 +905,10 @@ try {
         $btnRefresh.Add_Click({ & $loadDir $script:PickerCurrentPath })
 
         $btnNewFolder.Add_Click({
-            $newName = Show-InputDialog -Title "新增雲端資料夾" -Prompt "請輸入要建立的新資料夾名稱："
+            $newName = Show-InputDialog -Title "新增雲端資料夾" -Prompt "請輸入要建立的新資料夾名稱：" -OwnerWindow $pWin
             if ([string]::IsNullOrWhiteSpace($newName)) { return }
             if (-not (Test-SafeRemotePath $newName) -or $newName -match '[/\\]') {
-                [System.Windows.MessageBox]::Show("資料夾名稱不可包含斜線或特殊非法字元。", "名稱無效", "OK", "Warning") | Out-Null
+                Show-MsgBox -Message "資料夾名稱不可包含斜線或特殊非法字元。" -Title "名稱無效" -Icon Warning -OwnerWindow $pWin | Out-Null
                 return
             }
             $targetNew = if ([string]::IsNullOrEmpty($script:PickerCurrentPath)) { $newName } else { "$($script:PickerCurrentPath)/$newName" }
@@ -883,7 +921,7 @@ try {
             if ($mkCode -eq 0) {
                 & $loadDir $script:PickerCurrentPath
             } else {
-                [System.Windows.MessageBox]::Show("建立雲端資料夾失敗（錯誤碼：$mkCode）。", "錯誤", "OK", "Error") | Out-Null
+                Show-MsgBox -Message "建立雲端資料夾失敗（錯誤碼：$mkCode）。" -Title "錯誤" -Icon Error -OwnerWindow $pWin | Out-Null
             }
         })
 
@@ -1048,7 +1086,7 @@ try {
             if ($chkMaxDel.IsChecked) {
                 $parsedInt = 0
                 if (-not [int]::TryParse($tbMaxDel.Text.Trim(), [ref]$parsedInt) -or $parsedInt -lt 1) {
-                    [System.Windows.MessageBox]::Show("「單次最多刪除筆數」請輸入大於 0 的整數。", "數值無效", "OK", "Warning") | Out-Null
+                    Show-MsgBox -Message "「單次最多刪除筆數」請輸入大於 0 的整數。" -Title "數值無效" -Icon Warning -OwnerWindow $fDlg | Out-Null
                     return
                 }
                 $maxDelVal = $parsedInt
@@ -1888,22 +1926,12 @@ try {
         )
 
         if (-not (Test-RcloneIntegrity)) {
-            [System.Windows.MessageBox]::Show(
-                "rclone.exe 檔案完整性驗證失敗（$($script:IntegrityMsg)），可能遭竄改或毀損！`r`n系統已拒絕執行同步以保護您的資料安全。",
-                "安全性警告",
-                [System.Windows.MessageBoxButton]::OK,
-                [System.Windows.MessageBoxImage]::Error
-            ) | Out-Null
+            Show-MsgBox -Message "rclone.exe 檔案完整性驗證失敗（$($script:IntegrityMsg)），可能遭竄改或毀損！`r`n系統已拒絕執行同步以保護您的資料安全。" -Title "安全性警告" -Icon Error | Out-Null
             return
         }
 
         if (-not (Test-GoogleAuth)) {
-            [System.Windows.MessageBox]::Show(
-                "尚未綁定 Google 雲端帳號！`r`n請先點擊右上角的「登入 / 綁定帳號」。",
-                "尚未登入",
-                [System.Windows.MessageBoxButton]::OK,
-                [System.Windows.MessageBoxImage]::Warning
-            ) | Out-Null
+            Show-MsgBox -Message "尚未綁定 Google 雲端帳號！`r`n請先點擊右上角的「登入 / 綁定帳號」。" -Title "尚未登入" -Icon Warning | Out-Null
             return
         }
 
@@ -1911,22 +1939,12 @@ try {
         $remotePath = ($txtRemotePath.Text.Trim().Trim('/', '\')) -replace '\\', '/'
 
         if ([string]::IsNullOrWhiteSpace($localPath) -or [string]::IsNullOrWhiteSpace($remotePath)) {
-            [System.Windows.MessageBox]::Show(
-                "請填寫「本機資料夾」與「雲端資料夾」路徑（不可同步整個雲端根目錄）。",
-                "設定不完整",
-                [System.Windows.MessageBoxButton]::OK,
-                [System.Windows.MessageBoxImage]::Warning
-            ) | Out-Null
+            Show-MsgBox -Message "請填寫「本機資料夾」與「雲端資料夾」路徑（不可同步整個雲端根目錄）。" -Title "設定不完整" -Icon Warning | Out-Null
             return
         }
 
         if (-not (Test-SafeRemotePath $remotePath)) {
-            [System.Windows.MessageBox]::Show(
-                "雲端資料夾路徑包含不安全或無效字元（例如 .. 或 : * ? "" < > |）。",
-                "路徑無效",
-                [System.Windows.MessageBoxButton]::OK,
-                [System.Windows.MessageBoxImage]::Warning
-            ) | Out-Null
+            Show-MsgBox -Message "雲端資料夾路徑包含不安全或無效字元（例如 .. 或 : * ? "" < > |）。" -Title "路徑無效" -Icon Warning | Out-Null
             return
         }
 
@@ -1937,12 +1955,7 @@ try {
         $txtRemotePath.Text = $remotePath
 
         if (-not (Test-Path $localPath)) {
-            $createRes = [System.Windows.MessageBox]::Show(
-                "本機資料夾不存在：`r`n$localPath`r`n`r`n是否要自動建立此資料夾？",
-                "建立本機資料夾",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Question
-            )
+            $createRes = Show-MsgBox -Message "本機資料夾不存在：`r`n$localPath`r`n`r`n是否要自動建立此資料夾？" -Title "建立本機資料夾" -Buttons YesNo -Icon Question
             if ($createRes -eq [System.Windows.MessageBoxResult]::Yes) {
                 New-Item -ItemType Directory -Force -Path $localPath | Out-Null
             } else {
@@ -1954,27 +1967,17 @@ try {
         $mode = $script:CurrentMode
 
         if ($Action -eq "run" -and $mode -eq "upload" -and -not $SkipConfirm) {
-            $confirm = [System.Windows.MessageBox]::Show(
-                "您目前選擇的是【本機 → 雲端（以本機為準）】！`r`n`r`n" +
+            $confirm = Show-MsgBox -Message ("您目前選擇的是【本機 → 雲端（以本機為準）】！`r`n`r`n" +
                 "• 本機新增、修改與搬移的資料 → 同步到雲端`r`n" +
                 "• 雲端有、本機已刪除的檔案 → 移入 Google 雲端垃圾桶`r`n`r`n" +
-                "確定要執行「本機 → 雲端」同步嗎？",
-                "確認上傳同步",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Question
-            )
+                "確定要執行「本機 → 雲端」同步嗎？") -Title "確認上傳同步" -Buttons YesNo -Icon Question
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
         } elseif ($Action -eq "run" -and $mode -eq "download" -and -not $SkipConfirm) {
             $bakHint = if ($script:Settings.BackupLocalOnDownload) { "（已啟用自動備份：被覆蓋或刪除的本機舊檔會先備份保留）" } else { "（注意：未啟用本機備份，本機多餘檔案會直接刪除）" }
-            $confirm = [System.Windows.MessageBox]::Show(
-                "您目前選擇的是【雲端 → 本機（以雲端為準）】！`r`n`r`n" +
+            $confirm = Show-MsgBox -Message ("您目前選擇的是【雲端 → 本機（以雲端為準）】！`r`n`r`n" +
                 "• 雲端最新檔案與資料夾結構 → 下載同步到本機`r`n" +
                 "• 本機有、雲端沒有的檔案 → 從本機移除`r`n$bakHint`r`n`r`n" +
-                "確定要執行「雲端 → 本機」同步嗎？",
-                "確認下載同步",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Warning
-            )
+                "確定要執行「雲端 → 本機」同步嗎？") -Title "確認下載同步" -Buttons YesNo -Icon Warning
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
         }
 
@@ -2076,7 +2079,7 @@ try {
         if ([string]::IsNullOrWhiteSpace($name)) { return }
         foreach ($existing in $script:Settings.Profiles) {
             if ($existing.Name -eq $name) {
-                [System.Windows.MessageBox]::Show("組別名稱「$name」已存在。", "重複名稱", "OK", "Warning") | Out-Null
+                Show-MsgBox -Message "組別名稱「$name」已存在。" -Title "重複名稱" -Icon Warning | Out-Null
                 return
             }
         }
@@ -2099,12 +2102,7 @@ try {
     $btnDeleteProfile.Add_Click({
         if ($script:Settings.Profiles.Count -le 1) { return }
         $curr = $script:Settings.ActiveProfile
-        $ans = [System.Windows.MessageBox]::Show(
-            "確定要刪除同步組別「$curr」嗎？（僅移除設定，不會刪除您的實際檔案）",
-            "確認刪除組別",
-            [System.Windows.MessageBoxButton]::YesNo,
-            [System.Windows.MessageBoxImage]::Question
-        )
+        $ans = Show-MsgBox -Message "確定要刪除同步組別「$curr」嗎？（僅移除設定，不會刪除您的實際檔案）" -Title "確認刪除組別" -Buttons YesNo -Icon Question
         if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
         for ($i = 0; $i -lt $script:Settings.Profiles.Count; $i++) {
             if ($script:Settings.Profiles[$i].Name -eq $curr) {
@@ -2124,7 +2122,9 @@ try {
         if (Test-Path $txtLocalPath.Text.Trim()) {
             $dlg.SelectedPath = $txtLocalPath.Text.Trim()
         }
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+        $win32Owner = New-Object GDriveSyncWin32.Win32WindowOwner($hwnd)
+        if ($dlg.ShowDialog($win32Owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             $txtLocalPath.Text = $dlg.SelectedPath
             Save-UIIntoActiveProfile
         }
@@ -2135,7 +2135,7 @@ try {
         if (Test-Path $p) {
             Start-Process "explorer.exe" -ArgumentList (Format-CliArg $p) | Out-Null
         } else {
-            [System.Windows.MessageBox]::Show("本機資料夾不存在：`r`n$p", "無法開啟", "OK", "Warning") | Out-Null
+            Show-MsgBox -Message "本機資料夾不存在：`r`n$p" -Title "無法開啟" -Icon Warning | Out-Null
         }
     })
 
@@ -2143,7 +2143,7 @@ try {
         $picked = Show-CloudFolderPicker -InitialPath $txtRemotePath.Text
         if ($null -ne $picked) {
             if ([string]::IsNullOrWhiteSpace($picked)) {
-                [System.Windows.MessageBox]::Show("為了資料安全，不建議直接同步整個 Google 雲端根目錄；請選擇或建立一個子資料夾。", "提示", "OK", "Information") | Out-Null
+                Show-MsgBox -Message "為了資料安全，不建議直接同步整個 Google 雲端根目錄；請選擇或建立一個子資料夾。" -Title "提示" -Icon Information | Out-Null
                 return
             }
             $txtRemotePath.Text = $picked
@@ -2155,7 +2155,7 @@ try {
     $btnOpenCloud.Add_Click({
         if (-not (Test-RcloneIntegrity)) { return }
         if (-not (Test-GoogleAuth)) {
-            [System.Windows.MessageBox]::Show("尚未登入 Google 雲端帳號，無法定位雲端資料夾。", "尚未登入", "OK", "Warning") | Out-Null
+            Show-MsgBox -Message "尚未登入 Google 雲端帳號，無法定位雲端資料夾。" -Title "尚未登入" -Icon Warning | Out-Null
             return
         }
         if ($null -ne $script:WebProc -and -not $script:WebProc.HasExited) { return }
@@ -2166,7 +2166,7 @@ try {
             return
         }
         if (-not (Test-SafeRemotePath $remotePath)) {
-            [System.Windows.MessageBox]::Show("雲端資料夾路徑無效。", "路徑無效", "OK", "Warning") | Out-Null
+            Show-MsgBox -Message "雲端資料夾路徑無效。" -Title "路徑無效" -Icon Warning | Out-Null
             return
         }
 
@@ -2244,7 +2244,7 @@ try {
 
     $btnLogin.Add_Click({
         if (-not (Test-RcloneIntegrity)) {
-            [System.Windows.MessageBox]::Show("rclone.exe 核心完整性驗證失敗，拒絕執行登入。", "安全警告", "OK", "Error") | Out-Null
+            Show-MsgBox -Message "rclone.exe 核心完整性驗證失敗，拒絕執行登入。" -Title "安全警告" -Icon Error | Out-Null
             return
         }
         $creds = Show-LoginDialog
@@ -2280,12 +2280,7 @@ Read-Host | Out-Null
     })
 
     $btnLogout.Add_Click({
-        $ans = [System.Windows.MessageBox]::Show(
-            "確定要登出並清除這台電腦上的 Google 登入憑證（rclone.conf）嗎？`r`n`r`n在實驗室或共用電腦使用完畢後執行此步驟可確保帳號安全。",
-            "確認登出並清除憑證",
-            [System.Windows.MessageBoxButton]::YesNo,
-            [System.Windows.MessageBoxImage]::Question
-        )
+        $ans = Show-MsgBox -Message "確定要登出並清除這台電腦上的 Google 登入憑證（rclone.conf）嗎？`r`n`r`n在實驗室或共用電腦使用完畢後執行此步驟可確保帳號安全。" -Title "確認登出並清除憑證" -Buttons YesNo -Icon Question
         if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
         SecureDelete-ConfFile
         Update-AuthUI
@@ -2303,13 +2298,8 @@ Read-Host | Out-Null
             $dirLabel = if ($prof.SyncMode -eq "download") { "雲端 → 本機" } else { "本機 → 雲端" }
             $summaryLines.Add("• $($prof.Name)（$dirLabel）：$($prof.LocalPath) ↔ $($prof.RemotePath)")
         }
-        $ans = [System.Windows.MessageBox]::Show(
-            "將依序同步以下共 $($script:Settings.Profiles.Count) 個組別：`r`n`r`n" +
-            ($summaryLines -join "`r`n") + "`r`n`r`n確定要開始全部同步嗎？",
-            "確認全部組別同步",
-            [System.Windows.MessageBoxButton]::YesNo,
-            [System.Windows.MessageBoxImage]::Question
-        )
+        $ans = Show-MsgBox -Message ("將依序同步以下共 $($script:Settings.Profiles.Count) 個組別：`r`n`r`n" +
+            ($summaryLines -join "`r`n") + "`r`n`r`n確定要開始全部同步嗎？") -Title "確認全部組別同步" -Buttons YesNo -Icon Question
         if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
         $script:BatchQueue.Clear()
@@ -2353,9 +2343,9 @@ Read-Host | Out-Null
             $sc.Description = "開啟 Google 雲端同步工具"
             $sc.Save()
             Append-LogLine "已建立桌面捷徑：$lnkPath"
-            [System.Windows.MessageBox]::Show("已在桌面建立捷徑：`r`n「Google雲端同步工具」", "建立成功", "OK", "Information") | Out-Null
+            Show-MsgBox -Message "已在桌面建立捷徑：`r`n「Google雲端同步工具」" -Title "建立成功" -Icon Information | Out-Null
         } catch {
-            [System.Windows.MessageBox]::Show("建立桌面捷徑失敗：$($_.Exception.Message)", "錯誤", "OK", "Error") | Out-Null
+            Show-MsgBox -Message "建立桌面捷徑失敗：$($_.Exception.Message)" -Title "錯誤" -Icon Error | Out-Null
         }
     })
 
@@ -2378,12 +2368,7 @@ Read-Host | Out-Null
     $window.Add_Closing({
         param($sender, $e)
         if ($null -ne $script:SyncProcess -and -not $script:SyncProcess.HasExited) {
-            $ans = [System.Windows.MessageBox]::Show(
-                "同步正在進行中，確定要中止並關閉視窗嗎？",
-                "確認關閉",
-                [System.Windows.MessageBoxButton]::YesNo,
-                [System.Windows.MessageBoxImage]::Warning
-            )
+            $ans = Show-MsgBox -Message "同步正在進行中，確定要中止並關閉視窗嗎？" -Title "確認關閉" -Buttons YesNo -Icon Warning
             if ($ans -eq [System.Windows.MessageBoxResult]::No) {
                 $e.Cancel = $true
                 return
