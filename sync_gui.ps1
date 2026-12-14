@@ -23,10 +23,15 @@ namespace GDriveSyncWin32 {
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("kernel32.dll")]
+        public static extern bool FreeConsole();
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern int SetCurrentProcessExplicitAppUserModelID(string AppID);
     }
 }
 "@
     }
+    [void][GDriveSyncWin32.NativeMethods]::SetCurrentProcessExplicitAppUserModelID("GDriveSyncTool.Portable.App")
 } catch {
     [System.Windows.Forms.MessageBox]::Show(
         "無法載入 WPF 介面元件：$($_.Exception.Message)",
@@ -2409,7 +2414,9 @@ Read-Host | Out-Null
     Refresh-ProfileCombo
     Load-ActiveProfileIntoUI
 
-    [void]$window.ShowDialog()
+    [void][GDriveSyncWin32.NativeMethods]::FreeConsole()
+    $wpfApp = if ($null -ne [System.Windows.Application]::Current) { [System.Windows.Application]::Current } else { New-Object System.Windows.Application }
+    [void]$wpfApp.Run($window)
 } catch {
     [System.Windows.MessageBox]::Show(
         "程式發生未預期的錯誤：`r`n$($_.Exception.Message)`r`n$($_.ScriptStackTrace)",
