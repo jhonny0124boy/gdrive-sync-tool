@@ -41,17 +41,15 @@ namespace GDriveSyncWin32 {
 $script:MutexCreated = $false
 $script:AppMutex = New-Object System.Threading.Mutex($true, "Local\GDriveSyncTool_Portable_Mutex", [ref]$script:MutexCreated)
 if (-not $script:MutexCreated) {
-    $hWnd = [GDriveSyncWin32.NativeMethods]::FindWindow($null, "Google 雲端同步工具")
+    $hWnd = [IntPtr]::Zero
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        $hWnd = [GDriveSyncWin32.NativeMethods]::FindWindow($null, "Google 雲端同步工具")
+        if ($hWnd -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 150
+    }
     if ($hWnd -ne [IntPtr]::Zero) {
         [void][GDriveSyncWin32.NativeMethods]::ShowWindow($hWnd, 9)
         [void][GDriveSyncWin32.NativeMethods]::SetForegroundWindow($hWnd)
-    } else {
-        [System.Windows.MessageBox]::Show(
-            "Google 雲端同步工具已經開啟中，請查看工作列視窗。",
-            "程式已開啟",
-            [System.Windows.MessageBoxButton]::OK,
-            [System.Windows.MessageBoxImage]::Information
-        ) | Out-Null
     }
     exit 0
 }
@@ -119,9 +117,10 @@ try {
     function Set-WindowIcon {
         param([System.Windows.Window]$Win)
         if ($null -eq $Win) { return }
-        if (Test-Path $script:AppIconIco) {
+        $iconFile = if (Test-Path $script:AppIconPng) { $script:AppIconPng } elseif (Test-Path $script:AppIconIco) { $script:AppIconIco } else { $null }
+        if ($iconFile) {
             try {
-                $Win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]::new($script:AppIconIco))
+                $Win.Icon = [System.Windows.Media.Imaging.BitmapFrame]::Create([Uri]::new($iconFile))
             } catch {}
         }
     }
