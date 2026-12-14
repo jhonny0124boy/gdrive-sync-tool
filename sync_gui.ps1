@@ -107,6 +107,7 @@ try {
     $script:IntegrityOk      = $false
     $script:IntegrityMsg     = "尚未檢查"
     $script:IsLoadingUI      = $false
+    $script:ConfProtected    = $false
 
     # --- Security & Utility Helpers ---
     function Cleanup-TempLogs {
@@ -276,7 +277,16 @@ try {
             if ($drive.DriveFormat -eq "NTFS") {
                 $user = $env:USERNAME
                 if (-not [string]::IsNullOrWhiteSpace($user)) {
-                    & icacls.exe $script:RcloneConf /inheritance:r /grant:r "${user}:(R,W)" 2>&1 | Out-Null
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName        = "icacls.exe"
+                    $psi.Arguments       = "`"$($script:RcloneConf)`" /inheritance:r /grant:r `"${user}:(R,W)`""
+                    $psi.UseShellExecute = $false
+                    $psi.CreateNoWindow  = $true
+                    $p = [System.Diagnostics.Process]::Start($psi)
+                    if ($null -ne $p) {
+                        [void]$p.WaitForExit(3000)
+                        $p.Dispose()
+                    }
                 }
             }
         } catch {
@@ -1535,13 +1545,17 @@ try {
 
     function Update-AuthUI {
         if (Test-GoogleAuth) {
-            Protect-ConfFile
+            if (-not $script:ConfProtected) {
+                Protect-ConfFile
+                $script:ConfProtected = $true
+            }
             $bdAuthPill.Background  = $brushGreenBg
             $txtAuthStatus.Foreground = $brushGreenFg
             $txtAuthStatus.Text     = "已綁定 Google 雲端 ($($script:Settings.RemoteName))"
             $txtBtnLogin.Text       = "切換 / 重登帳號"
             $btnLogout.Visibility   = "Visible"
         } else {
+            $script:ConfProtected   = $false
             $bdAuthPill.Background  = $brushAmberBg
             $txtAuthStatus.Foreground = $brushAmberFg
             $txtAuthStatus.Text     = "尚未登入 Google 雲端（請先點右側按鈕登入）"
@@ -2280,6 +2294,7 @@ Read-Host | Out-Null
 "@
         $bytes = [System.Text.Encoding]::Unicode.GetBytes($psCmd)
         $b64   = [Convert]::ToBase64String($bytes)
+        $script:ConfProtected = $false
         Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $b64" | Out-Null
     })
 
@@ -2287,6 +2302,7 @@ Read-Host | Out-Null
         $ans = Show-MsgBox -Message "確定要登出並清除這台電腦上的 Google 登入憑證（rclone.conf）嗎？`r`n`r`n在實驗室或共用電腦使用完畢後執行此步驟可確保帳號安全。" -Title "確認登出並清除憑證" -Buttons YesNo -Icon Question
         if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
         SecureDelete-ConfFile
+        $script:ConfProtected = $false
         Update-AuthUI
         Append-LogLine "已安全清除本機 Google 授權憑證（rclone.conf）。"
     })
@@ -2366,7 +2382,9 @@ Read-Host | Out-Null
     })
 
     $window.Add_Activated({
-        Update-AuthUI
+        if (-not $script:ConfProtected) {
+            Update-AuthUI
+        }
     })
 
     $window.Add_Closing({
