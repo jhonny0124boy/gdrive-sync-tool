@@ -94,20 +94,20 @@ try {
     $script:StatDelete       = 0
     $script:StatModTime      = 0
     $script:CurrentBackupDir = $null
-    $script:BatchQueue       = New-Object System.Collections.Generic.Queue[object]
-    $script:BatchTotal       = 0
-    $script:BatchDone        = 0
     $script:ActiveToast      = $null
     $script:ToastTimer       = $null
     $script:WebProc          = $null
     $script:WebOutTask       = $null
     $script:WebErrTask       = $null
     $script:WebTargetName    = ""
+    $script:WebTargetFullPath = ""
     $script:WebTimer         = $null
     $script:IntegrityOk      = $false
     $script:IntegrityMsg     = "尚未檢查"
     $script:IsLoadingUI      = $false
     $script:ConfProtected    = $false
+    $script:CloudDirCache      = @{}
+    $script:CloudFolderIdCache = @{}
 
     # --- Security & Utility Helpers ---
     function Cleanup-TempLogs {
@@ -118,6 +118,11 @@ try {
             Get-ChildItem -Path $tmpDir -Filter "rclone_lsf_*.txt" -ErrorAction SilentlyContinue |
                 Remove-Item -Force -ErrorAction SilentlyContinue
         } catch {}
+    }
+
+    function Clear-CloudFolderCache {
+        $script:CloudDirCache.Clear()
+        $script:CloudFolderIdCache.Clear()
     }
 
     function Set-WindowIcon {
@@ -143,10 +148,132 @@ try {
         if ($null -eq $targetOwner -and $null -ne $window -and $window.IsLoaded) {
             $targetOwner = $window
         }
+
+        [xml]$msgXml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="提示" Width="450" SizeToContent="Height" MinHeight="160" MaxHeight="520"
+        ResizeMode="NoResize" Background="#F4F6F9"
+        FontFamily="Microsoft JhengHei UI" FontSize="13">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Border Grid.Row="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Border x:Name="bdMsgIcon" Grid.Column="0" Width="36" Height="36" CornerRadius="18"
+                        VerticalAlignment="Top" Margin="0,0,12,0" Background="#EFF6FF">
+                    <TextBlock x:Name="txtMsgGlyph" FontFamily="Segoe MDL2 Assets" FontSize="17"
+                               HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#2563EB"/>
+                </Border>
+                <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" MaxHeight="360">
+                    <TextBlock x:Name="txtMsgBody" TextWrapping="Wrap" Foreground="#1E293B" LineHeight="20" VerticalAlignment="Center"/>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="btnMsgSecondary" Content="否" MinWidth="84" Height="34" Padding="14,0" Margin="0,0,8,0"
+                    Background="White" BorderBrush="#CBD5E1" BorderThickness="1" Foreground="#334155" Cursor="Hand"/>
+            <Button x:Name="btnMsgPrimary" Content="確定" MinWidth="84" Height="34" Padding="16,0"
+                    Background="#2563EB" Foreground="White" BorderThickness="0" FontWeight="SemiBold" Cursor="Hand"/>
+        </StackPanel>
+    </Grid>
+</Window>
+"@
+        $mReader = New-Object System.Xml.XmlNodeReader $msgXml
+        $mDlg    = [Windows.Markup.XamlReader]::Load($mReader)
+        $mDlg.Title = $Title
+        Set-WindowIcon $mDlg
         if ($null -ne $targetOwner -and $targetOwner.IsLoaded) {
-            return [System.Windows.MessageBox]::Show($targetOwner, $Message, $Title, $Buttons, $Icon)
+            $mDlg.Owner = $targetOwner
+            $mDlg.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterOwner
+        } else {
+            $mDlg.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
         }
-        return [System.Windows.MessageBox]::Show($Message, $Title, $Buttons, $Icon)
+
+        $bdIcon    = $mDlg.FindName("bdMsgIcon")
+        $txtGlyph  = $mDlg.FindName("txtMsgGlyph")
+        $txtBody   = $mDlg.FindName("txtMsgBody")
+        $btnSec    = $mDlg.FindName("btnMsgSecondary")
+        $btnPri    = $mDlg.FindName("btnMsgPrimary")
+        $txtBody.Text = $Message
+
+        $bc = New-Object System.Windows.Media.BrushConverter
+        switch ($Icon) {
+            ([System.Windows.MessageBoxImage]::Error) {
+                $bdIcon.Background   = $bc.ConvertFromString("#FEF2F2")
+                $txtGlyph.Foreground = $bc.ConvertFromString("#DC2626")
+                $txtGlyph.Text       = [string][char]0xEA39
+            }
+            ([System.Windows.MessageBoxImage]::Warning) {
+                $bdIcon.Background   = $bc.ConvertFromString("#FEF3C7")
+                $txtGlyph.Foreground = $bc.ConvertFromString("#D97706")
+                $txtGlyph.Text       = [string][char]0xE7BA
+            }
+            ([System.Windows.MessageBoxImage]::Question) {
+                $bdIcon.Background   = $bc.ConvertFromString("#EFF6FF")
+                $txtGlyph.Foreground = $bc.ConvertFromString("#2563EB")
+                $txtGlyph.Text       = [string][char]0xE897
+            }
+            default {
+                $bdIcon.Background   = $bc.ConvertFromString("#EFF6FF")
+                $txtGlyph.Foreground = $bc.ConvertFromString("#2563EB")
+                $txtGlyph.Text       = [string][char]0xE946
+            }
+        }
+
+        $script:MsgBoxResult = [System.Windows.MessageBoxResult]::None
+        if ($Buttons -eq [System.Windows.MessageBoxButton]::YesNo) {
+            $script:MsgBoxResult = [System.Windows.MessageBoxResult]::No
+            $btnSec.Content      = "否"
+            $btnSec.Visibility   = "Visible"
+            $btnSec.IsCancel     = $true
+            $btnPri.Content      = "是"
+            $btnPri.IsDefault    = $true
+            $btnPri.Add_Click({
+                $script:MsgBoxResult = [System.Windows.MessageBoxResult]::Yes
+                $mDlg.Close()
+            })
+            $btnSec.Add_Click({
+                $script:MsgBoxResult = [System.Windows.MessageBoxResult]::No
+                $mDlg.Close()
+            })
+        } elseif ($Buttons -eq [System.Windows.MessageBoxButton]::OKCancel) {
+            $script:MsgBoxResult = [System.Windows.MessageBoxResult]::Cancel
+            $btnSec.Content      = "取消"
+            $btnSec.Visibility   = "Visible"
+            $btnSec.IsCancel     = $true
+            $btnPri.Content      = "確定"
+            $btnPri.IsDefault    = $true
+            $btnPri.Add_Click({
+                $script:MsgBoxResult = [System.Windows.MessageBoxResult]::OK
+                $mDlg.Close()
+            })
+            $btnSec.Add_Click({
+                $script:MsgBoxResult = [System.Windows.MessageBoxResult]::Cancel
+                $mDlg.Close()
+            })
+        } else {
+            $script:MsgBoxResult = [System.Windows.MessageBoxResult]::OK
+            $btnSec.Visibility   = "Collapsed"
+            $btnPri.Content      = "確定"
+            $btnPri.IsDefault    = $true
+            $btnPri.IsCancel     = $true
+            $btnPri.Add_Click({
+                $script:MsgBoxResult = [System.Windows.MessageBoxResult]::OK
+                $mDlg.Close()
+            })
+        }
+
+        $null = $mDlg.ShowDialog()
+        return $script:MsgBoxResult
     }
 
     function Cleanup-Toast {
@@ -661,6 +788,53 @@ try {
         return $null
     }
 
+    function Invoke-GoogleLoginFlow {
+        if (-not (Test-RcloneIntegrity)) {
+            Show-MsgBox -Message "rclone.exe 核心完整性驗證失敗，拒絕執行登入。" -Title "安全警告" -Icon Error | Out-Null
+            return
+        }
+        $creds = Show-LoginDialog
+        if ($null -eq $creds) { return }
+
+        Clear-CloudFolderCache
+        $exeEsc  = $script:RcloneExe -replace "'", "''"
+        $confEsc = $script:RcloneConf -replace "'", "''"
+        $remEsc  = $script:Settings.RemoteName -replace "'", "''"
+
+        if (-not [string]::IsNullOrWhiteSpace($creds.ClientId)) {
+            $cidEsc  = $creds.ClientId -replace "'", "''"
+            $csecEsc = $creds.ClientSecret -replace "'", "''"
+            Append-LogLine "已開啟 Google 授權視窗（使用自訂 Client ID），請在瀏覽器完成登入並點擊「允許」..."
+            $createLine = "& '$exeEsc' config create '$remEsc' drive client_id='$cidEsc' client_secret='$csecEsc' --config '$confEsc'"
+        } else {
+            Append-LogLine "已開啟 Google 授權視窗（使用預設憑證），請在瀏覽器完成登入並點擊「允許」..."
+            $createLine = "& '$exeEsc' config create '$remEsc' drive --config '$confEsc'"
+        }
+
+        $psCmd = @"
+Write-Host '=== Google 雲端帳號綁定 ===' -ForegroundColor Cyan
+Write-Host '接下來將自動開啟瀏覽器進行 Google OAuth 登入，請登入您的帳號並點擊「允許」。'
+Write-Host ''
+& '$exeEsc' config delete '$remEsc' --config '$confEsc' 2>`$null
+$createLine
+Write-Host ''
+Write-Host '綁定程序已結束！請按 Enter 鍵關閉此視窗並回到同步工具。' -ForegroundColor Green
+Read-Host | Out-Null
+"@
+        $bytes = [System.Text.Encoding]::Unicode.GetBytes($psCmd)
+        $b64   = [Convert]::ToBase64String($bytes)
+        $script:ConfProtected = $false
+        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $b64" | Out-Null
+    }
+
+    function Prompt-TokenExpiredRelogin {
+        param([System.Windows.Window]$OwnerWindow = $null)
+        $ans = Show-MsgBox -Message ("Google 雲端的登入授權已過期或失效（個人測試版憑證約每 7 天需重新授權一次）。`r`n`r`n" +
+            "是否要立即開啟登入視窗重新授權？（系統已自動保留您的 Client ID 與 Secret，直接點確定即可）") `
+            -Title "Google 授權已過期" -Buttons YesNo -Icon Warning -OwnerWindow $OwnerWindow
+        return ($ans -eq [System.Windows.MessageBoxResult]::Yes)
+    }
+
     # --- Cloud Folder Picker WPF Dialog ---
     function Show-CloudFolderPicker {
         param([string]$InitialPath = "")
@@ -677,7 +851,7 @@ try {
         [xml]$pickerXml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="選擇 Google 雲端資料夾" Width="560" Height="490" MinWidth="480" MinHeight="400"
+        Title="選擇 Google 雲端資料夾" Width="580" Height="520" MinWidth="520" MinHeight="420"
         WindowStartupLocation="CenterOwner" Background="#F4F6F9"
         FontFamily="Microsoft JhengHei UI" FontSize="13">
     <Window.Resources>
@@ -712,32 +886,50 @@ try {
             </Grid>
         </Border>
 
-        <!-- Toolbar -->
-        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,10">
-            <Button x:Name="btnCloudUp" Style="{StaticResource SecBtn}" Margin="0,0,8,0">
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE74A;" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBlock Text="回上一層" VerticalAlignment="Center"/>
-                </StackPanel>
-            </Button>
-            <Button x:Name="btnCloudRefresh" Style="{StaticResource SecBtn}" Margin="0,0,8,0">
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBlock Text="重新整理" VerticalAlignment="Center"/>
-                </StackPanel>
-            </Button>
-            <Button x:Name="btnCloudNewFolder" Style="{StaticResource SecBtn}">
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8F4;" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <TextBlock Text="新增雲端資料夾" VerticalAlignment="Center"/>
-                </StackPanel>
-            </Button>
-        </StackPanel>
+        <!-- Toolbar & Quick Filter -->
+        <Grid Grid.Row="1" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="0,0,10,0">
+                <Button x:Name="btnCloudUp" Style="{StaticResource SecBtn}" Margin="0,0,8,0">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE74A;" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBlock Text="回上一層" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="btnCloudRefresh" Style="{StaticResource SecBtn}" Margin="0,0,8,0">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBlock Text="重新整理" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="btnCloudNewFolder" Style="{StaticResource SecBtn}">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8F4;" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBlock Text="新增雲端資料夾" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+            <Grid Grid.Column="1">
+                <TextBox x:Name="txtCloudFilter" Height="32" Padding="8,4" VerticalContentAlignment="Center"
+                         BorderBrush="#CBD5E1" BorderThickness="1" Background="White"/>
+                <TextBlock x:Name="txtCloudFilterPlaceholder" Text="篩選資料夾..." Foreground="#94A3B8"
+                           VerticalAlignment="Center" Margin="10,0,0,0" IsHitTestVisible="False"/>
+            </Grid>
+        </Grid>
 
         <!-- Folder List -->
         <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="4">
             <Grid>
-                <ListBox x:Name="lstCloudFolders" BorderThickness="0" Background="Transparent"
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <ProgressBar x:Name="pbCloudLoading" Grid.Row="0" Height="3" IsIndeterminate="True" Foreground="#2563EB"
+                             Background="Transparent" BorderThickness="0" Visibility="Collapsed" Margin="0,0,0,2"/>
+                <ListBox x:Name="lstCloudFolders" Grid.Row="1" BorderThickness="0" Background="Transparent"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
@@ -749,7 +941,7 @@ try {
                         </DataTemplate>
                     </ListBox.ItemTemplate>
                 </ListBox>
-                <TextBlock x:Name="txtCloudEmptyHint" Text="（此層沒有子資料夾，可直接點選下方「確定選擇」使用目前位置）"
+                <TextBlock x:Name="txtCloudEmptyHint" Grid.Row="1" Text="（此層沒有子資料夾，可直接點選下方「確定選擇」使用目前位置）"
                            Foreground="#94A3B8" HorizontalAlignment="Center" VerticalAlignment="Center"
                            TextWrapping="Wrap" Margin="20" Visibility="Collapsed" IsHitTestVisible="False"/>
             </Grid>
@@ -786,6 +978,9 @@ try {
         $btnUp          = $pWin.FindName("btnCloudUp")
         $btnRefresh     = $pWin.FindName("btnCloudRefresh")
         $btnNewFolder   = $pWin.FindName("btnCloudNewFolder")
+        $txtFilter      = $pWin.FindName("txtCloudFilter")
+        $txtFilterPh    = $pWin.FindName("txtCloudFilterPlaceholder")
+        $pbLoading      = $pWin.FindName("pbCloudLoading")
         $lstFolders     = $pWin.FindName("lstCloudFolders")
         $txtEmptyHint   = $pWin.FindName("txtCloudEmptyHint")
         $txtPStatus     = $pWin.FindName("txtCloudPickerStatus")
@@ -794,11 +989,13 @@ try {
         $btnCancel      = $pWin.FindName("btnCloudCancel")
 
         $cleanInit = ($InitialPath.Trim().Trim('/', '\')) -replace '\\', '/'
-        $script:PickerCurrentPath = $cleanInit
-        $script:PickerResultPath  = $null
-        $script:PickerProc        = $null
-        $script:PickerOutTask     = $null
-        $script:PickerErrTask     = $null
+        $script:PickerCurrentPath    = $cleanInit
+        $script:PickerResultPath     = $null
+        $script:PickerProc           = $null
+        $script:PickerOutTask        = $null
+        $script:PickerErrTask        = $null
+        $script:PickerAllFolders     = @()
+        $script:PickerReloginRequested = $false
 
         $updatePreview = {
             $sel = $lstFolders.SelectedItem
@@ -812,33 +1009,91 @@ try {
             }
         }
 
+        $applyFilter = {
+            $rawQ = $txtFilter.Text
+            $txtFilterPh.Visibility = if ($rawQ.Length -gt 0) { "Collapsed" } else { "Visible" }
+            $q = $rawQ.Trim()
+            $filtered = New-Object System.Collections.Generic.List[string]
+            foreach ($fName in $script:PickerAllFolders) {
+                if ([string]::IsNullOrEmpty($q) -or $fName.IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $filtered.Add($fName)
+                }
+            }
+            $lstFolders.ItemsSource = $filtered
+            if ($script:PickerAllFolders.Count -eq 0) {
+                $txtEmptyHint.Text = "（此層沒有子資料夾，可直接點選下方「確定選擇」使用目前位置）"
+                $txtEmptyHint.Visibility = "Visible"
+            } elseif ($filtered.Count -eq 0) {
+                $txtEmptyHint.Text = "找不到符合「$q」的資料夾"
+                $txtEmptyHint.Visibility = "Visible"
+            } else {
+                $txtEmptyHint.Visibility = "Collapsed"
+            }
+        }
+
         $pickerTimer = New-Object System.Windows.Threading.DispatcherTimer
         $pickerTimer.Interval = [TimeSpan]::FromMilliseconds(100)
 
         $loadDir = {
-            param([string]$TargetSubPath)
+            param(
+                [string]$TargetSubPath,
+                [switch]$ForceRefresh
+            )
             if ($null -ne $script:PickerProc -and -not $script:PickerProc.HasExited) { return }
 
             $TargetSubPath = ($TargetSubPath.Trim().Trim('/'))
             $script:PickerCurrentPath = $TargetSubPath
             $txtBreadcrumb.Text = if ([string]::IsNullOrEmpty($TargetSubPath)) { "我的雲端硬碟" } else { "我的雲端硬碟 / " + ($TargetSubPath -replace '/', ' / ') }
             $btnUp.IsEnabled = -not [string]::IsNullOrEmpty($TargetSubPath)
+            $txtFilter.Text = ""
+            $txtFilterPh.Visibility = "Visible"
+
+            if (-not $ForceRefresh -and $script:CloudDirCache.ContainsKey($TargetSubPath)) {
+                $script:PickerAllFolders = @($script:CloudDirCache[$TargetSubPath])
+                $pbLoading.Visibility    = "Collapsed"
+                $btnRefresh.IsEnabled    = $true
+                $btnNewFolder.IsEnabled  = $true
+                $btnSelect.IsEnabled     = $true
+                & $applyFilter
+                $txtPStatus.Text = "共找到 $($script:PickerAllFolders.Count) 個子資料夾（已快取秒開，點「重新整理」可同步最新清單）"
+                & $updatePreview
+                return
+            }
+
             $btnRefresh.IsEnabled = $false
             $btnNewFolder.IsEnabled = $false
             $btnSelect.IsEnabled = $false
+            $script:PickerAllFolders = @()
             $lstFolders.ItemsSource = $null
             $txtEmptyHint.Visibility = "Collapsed"
+            $pbLoading.Visibility = "Visible"
             $txtPStatus.Text = "正在向 Google 雲端讀取資料夾清單..."
             & $updatePreview
 
-            $remoteSpec = "$($script:Settings.RemoteName):$TargetSubPath"
-            $argStr = @(
-                "lsf",
-                (Format-CliArg $remoteSpec),
-                "--dirs-only",
-                "--max-depth", "1",
-                "--config", (Format-CliArg $script:RcloneConf)
-            ) -join " "
+            $cachedFolderId = if ($script:CloudFolderIdCache.ContainsKey($TargetSubPath)) { [string]$script:CloudFolderIdCache[$TargetSubPath] } else { "" }
+            if (-not [string]::IsNullOrWhiteSpace($cachedFolderId)) {
+                $argStr = @(
+                    "lsjson",
+                    (Format-CliArg "$($script:Settings.RemoteName):"),
+                    "--dirs-only",
+                    "--max-depth", "1",
+                    "--no-modtime",
+                    "--no-mimetype",
+                    "--drive-root-folder-id", (Format-CliArg $cachedFolderId),
+                    "--config", (Format-CliArg $script:RcloneConf)
+                ) -join " "
+            } else {
+                $remoteSpec = "$($script:Settings.RemoteName):$TargetSubPath"
+                $argStr = @(
+                    "lsjson",
+                    (Format-CliArg $remoteSpec),
+                    "--dirs-only",
+                    "--max-depth", "1",
+                    "--no-modtime",
+                    "--no-mimetype",
+                    "--config", (Format-CliArg $script:RcloneConf)
+                ) -join " "
+            }
 
             try {
                 $script:PickerProc    = New-RcloneProcess -ArgString $argStr -RedirectStreams
@@ -846,10 +1101,11 @@ try {
                 $script:PickerErrTask = $script:PickerProc.StandardError.ReadToEndAsync()
                 $pickerTimer.Start()
             } catch {
-                $txtPStatus.Text = "讀取失敗：$($_.Exception.Message)"
-                $btnRefresh.IsEnabled = $true
+                $pbLoading.Visibility   = "Collapsed"
+                $txtPStatus.Text        = "讀取失敗：$($_.Exception.Message)"
+                $btnRefresh.IsEnabled   = $true
                 $btnNewFolder.IsEnabled = $true
-                $btnSelect.IsEnabled = $true
+                $btnSelect.IsEnabled    = $true
             }
         }
 
@@ -865,35 +1121,61 @@ try {
                 $script:PickerOutTask = $null
                 $script:PickerErrTask = $null
 
-                $folders = New-Object System.Collections.Generic.List[string]
-                if (-not [string]::IsNullOrEmpty($outText)) {
-                    foreach ($ln in ($outText -split "`r?`n")) {
-                        $clean = $ln.Trim().TrimEnd('/')
-                        if (-not [string]::IsNullOrWhiteSpace($clean)) {
-                            $folders.Add($clean)
-                        }
-                    }
-                }
-
-                $btnRefresh.IsEnabled = $true
+                $pbLoading.Visibility   = "Collapsed"
+                $btnRefresh.IsEnabled   = $true
                 $btnNewFolder.IsEnabled = $true
-                $btnSelect.IsEnabled = $true
+                $btnSelect.IsEnabled    = $true
 
                 if ($code -eq 0) {
-                    $lstFolders.ItemsSource = $folders
-                    $txtPStatus.Text = "共找到 $($folders.Count) 個子資料夾"
-                    $txtEmptyHint.Visibility = if ($folders.Count -eq 0) { "Visible" } else { "Collapsed" }
-                } else {
-                    if ($errMsg -match "directory not found" -and -not [string]::IsNullOrEmpty($script:PickerCurrentPath)) {
-                        $txtPStatus.Text = "找不到「$($script:PickerCurrentPath)」，已改為顯示雲端根目錄"
-                        & $loadDir ""
-                        return
+                    $folders = New-Object System.Collections.Generic.List[string]
+                    if (-not [string]::IsNullOrWhiteSpace($outText)) {
+                        try {
+                            $parsed = $outText | ConvertFrom-Json
+                            foreach ($it in @($parsed)) {
+                                if ($null -ne $it -and -not [string]::IsNullOrWhiteSpace([string]$it.Name)) {
+                                    $fName = ([string]$it.Name).Trim().TrimEnd('/')
+                                    $folders.Add($fName)
+                                    if (-not [string]::IsNullOrWhiteSpace([string]$it.ID)) {
+                                        $childKey = if ([string]::IsNullOrEmpty($script:PickerCurrentPath)) { $fName } else { "$($script:PickerCurrentPath)/$fName" }
+                                        $script:CloudFolderIdCache[$childKey] = [string]$it.ID
+                                    }
+                                }
+                            }
+                        } catch {}
                     }
-                    $txtPStatus.Text = "無法讀取雲端資料夾（錯誤碼：$code）：$errMsg"
-                    $txtEmptyHint.Visibility = "Visible"
+                    $sorted = @($folders | Sort-Object)
+                    $script:CloudDirCache[$script:PickerCurrentPath] = $sorted
+                    $script:PickerAllFolders = $sorted
+                    & $applyFilter
+                    $txtPStatus.Text = "共找到 $($sorted.Count) 個子資料夾"
+                } else {
+                    if ($errMsg -match "token expired|invalid_grant|couldn't fetch token|401 Unauthorized") {
+                        $txtPStatus.Text = "Google 登入授權已過期，請重新登入。"
+                        if (Prompt-TokenExpiredRelogin -OwnerWindow $pWin) {
+                            $script:PickerReloginRequested = $true
+                            $pWin.DialogResult = $false
+                            $pWin.Close()
+                            return
+                        }
+                    } elseif ($errMsg -match "directory not found" -and -not [string]::IsNullOrEmpty($script:PickerCurrentPath)) {
+                        $script:CloudFolderIdCache.Remove($script:PickerCurrentPath)
+                        $script:CloudDirCache.Remove($script:PickerCurrentPath)
+                        $txtPStatus.Text = "找不到「$($script:PickerCurrentPath)」，已改為顯示雲端根目錄"
+                        & $loadDir "" -ForceRefresh
+                        return
+                    } else {
+                        $txtPStatus.Text = "無法讀取雲端資料夾（錯誤碼：$code）：$errMsg"
+                    }
+                    $script:PickerAllFolders = @()
+                    & $applyFilter
                 }
                 & $updatePreview
             }
+        })
+
+        $txtFilter.Add_TextChanged({
+            & $applyFilter
+            & $updatePreview
         })
 
         $lstFolders.Add_SelectionChanged({ & $updatePreview })
@@ -916,7 +1198,7 @@ try {
             }
         })
 
-        $btnRefresh.Add_Click({ & $loadDir $script:PickerCurrentPath })
+        $btnRefresh.Add_Click({ & $loadDir $script:PickerCurrentPath -ForceRefresh })
 
         $btnNewFolder.Add_Click({
             $newName = Show-InputDialog -Title "新增雲端資料夾" -Prompt "請輸入要建立的新資料夾名稱：" -OwnerWindow $pWin
@@ -933,7 +1215,8 @@ try {
             $mkCode = $p.ExitCode
             $p.Dispose()
             if ($mkCode -eq 0) {
-                & $loadDir $script:PickerCurrentPath
+                $script:CloudDirCache.Remove($script:PickerCurrentPath)
+                & $loadDir $script:PickerCurrentPath -ForceRefresh
             } else {
                 Show-MsgBox -Message "建立雲端資料夾失敗（錯誤碼：$mkCode）。" -Title "錯誤" -Icon Error -OwnerWindow $pWin | Out-Null
             }
@@ -959,87 +1242,145 @@ try {
 
         $pWin.Add_Loaded({ & $loadDir $cleanInit })
 
-        if ($pWin.ShowDialog() -eq $true) {
+        $dlgRes = $pWin.ShowDialog()
+        if ($script:PickerReloginRequested) {
+            Invoke-GoogleLoginFlow
+            return $null
+        }
+        if ($dlgRes -eq $true) {
             return $script:PickerResultPath
         }
         return $null
     }
 
-    # --- Exclude & Safety Settings Dialog ---
+    # --- Settings Dialog (Safety/Filters & Export/Import Tabs) ---
     function Show-FilterSettingsDialog {
         [xml]$filterXml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="排除規則與安全設定" Width="560" Height="560" WindowStartupLocation="CenterOwner"
+        Title="設定" Width="580" Height="590" WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize" Background="#F4F6F9" FontFamily="Microsoft JhengHei UI" FontSize="13">
-    <Grid Margin="18">
+    <Grid Margin="16">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Section 1: Safety Guards -->
-        <Border Grid.Row="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
-            <StackPanel>
-                <TextBlock Text="安全防護設定" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,8"/>
-                <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                    <CheckBox x:Name="chkMaxDelete" Content="啟用大量刪除保護（單次刪除超過" VerticalContentAlignment="Center" Foreground="#1E293B"/>
-                    <TextBox x:Name="txtMaxDeleteCount" Width="50" Height="26" Margin="6,0,6,0" Padding="4,2"
-                             VerticalContentAlignment="Center" HorizontalContentAlignment="Center" BorderBrush="#CBD5E1"/>
-                    <TextBlock Text="個檔案時自動中止）" VerticalAlignment="Center" Foreground="#1E293B"/>
-                </StackPanel>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <CheckBox x:Name="chkBackupDownload" Grid.Column="0" Content="「雲端 → 本機」覆蓋或刪除前，自動備份本機舊檔"
-                              VerticalContentAlignment="Center" Foreground="#1E293B"/>
-                    <Button x:Name="btnOpenBackupDir" Grid.Column="1" Content="開啟備份資料夾" Height="28" Padding="10,2"
-                            Background="White" BorderBrush="#CBD5E1" Foreground="#334155" Cursor="Hand" FontSize="12"/>
+        <TabControl Grid.Row="0" Margin="0,0,0,12" Background="#F4F6F9" BorderBrush="#CBD5E1">
+            <TabItem Padding="14,6">
+                <TabItem.Header>
+                    <TextBlock Text="安全與排除規則" FontWeight="SemiBold"/>
+                </TabItem.Header>
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Section 1: Safety Guards -->
+                    <Border Grid.Row="0" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="安全防護設定" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,8"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <CheckBox x:Name="chkMaxDelete" Content="啟用大量刪除保護（單次刪除超過" VerticalContentAlignment="Center" Foreground="#1E293B"/>
+                                <TextBox x:Name="txtMaxDeleteCount" Width="50" Height="26" Margin="6,0,6,0" Padding="4,2"
+                                         VerticalContentAlignment="Center" HorizontalContentAlignment="Center" BorderBrush="#CBD5E1"/>
+                                <TextBlock Text="個檔案時自動中止）" VerticalAlignment="Center" Foreground="#1E293B"/>
+                            </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <CheckBox x:Name="chkBackupDownload" Grid.Column="0" Content="「雲端 → 本機」覆蓋或刪除前，自動備份本機舊檔"
+                                          VerticalContentAlignment="Center" Foreground="#1E293B"/>
+                                <Button x:Name="btnOpenBackupDir" Grid.Column="1" Content="開啟備份資料夾" Height="28" Padding="10,2"
+                                        Background="White" BorderBrush="#CBD5E1" Foreground="#334155" Cursor="Hand" FontSize="12"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section 2: Exclude Presets -->
+                    <Border Grid.Row="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="常見排除規則（不納入同步）" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,8"/>
+                            <CheckBox x:Name="chkPresetOffice" Margin="0,0,0,6" Foreground="#1E293B">
+                                <TextBlock Text="Office 暫存檔（~$*）"/>
+                            </CheckBox>
+                            <CheckBox x:Name="chkPresetSystem" Margin="0,0,0,6" Foreground="#1E293B">
+                                <TextBlock Text="系統與暫存檔（*.tmp, *.bak, Thumbs.db, desktop.ini, .DS_Store）"/>
+                            </CheckBox>
+                            <CheckBox x:Name="chkPresetVideos" Margin="0,0,0,6" Foreground="#1E293B">
+                                <TextBlock Text="大型影片檔（*.mp4, *.mov, *.avi, *.mkv）"/>
+                            </CheckBox>
+                            <CheckBox x:Name="chkPresetDev" Margin="0,0,0,8" Foreground="#1E293B">
+                                <TextBlock Text="程式開發目錄（.git/, node_modules/, __pycache__/, .venv/）"/>
+                            </CheckBox>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="單檔大小上限：" VerticalAlignment="Center" Foreground="#334155" Margin="0,0,8,0"/>
+                                <ComboBox x:Name="cmbMaxSize" Width="190" Height="30" VerticalContentAlignment="Center">
+                                    <ComboBoxItem Content="不限制單檔大小" Tag="0"/>
+                                    <ComboBoxItem Content="超過 100 MB 不同步" Tag="100"/>
+                                    <ComboBoxItem Content="超過 500 MB 不同步" Tag="500"/>
+                                    <ComboBoxItem Content="超過 1 GB (1024 MB) 不同步" Tag="1024"/>
+                                </ComboBox>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Section 3: Custom Rules -->
+                    <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,12">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="自訂排除規則（每行一條，例：*.iso 或 舊資料/**）" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,6"/>
+                            <TextBox x:Name="txtCustomFilters" Grid.Row="1" AcceptsReturn="True" TextWrapping="NoWrap"
+                                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                     FontFamily="Consolas, Microsoft JhengHei UI" FontSize="12" Padding="8"
+                                     BorderBrush="#CBD5E1" Background="#F8FAFC"/>
+                        </Grid>
+                    </Border>
                 </Grid>
-            </StackPanel>
-        </Border>
+            </TabItem>
 
-        <!-- Section 2: Exclude Presets -->
-        <Border Grid.Row="1" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
-            <StackPanel>
-                <TextBlock Text="常見排除規則（不納入同步）" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,8"/>
-                <CheckBox x:Name="chkPresetOffice" Content="Office 暫存檔（~$*）" Margin="0,0,0,6" Foreground="#1E293B"/>
-                <CheckBox x:Name="chkPresetSystem" Content="系統與暫存檔（*.tmp, *.bak, Thumbs.db, desktop.ini, .DS_Store）" Margin="0,0,0,6" Foreground="#1E293B"/>
-                <CheckBox x:Name="chkPresetVideos" Content="大型影片檔（*.mp4, *.mov, *.avi, *.mkv）" Margin="0,0,0,6" Foreground="#1E293B"/>
-                <CheckBox x:Name="chkPresetDev" Content="程式開發目錄（.git/, node_modules/, __pycache__/, .venv/）" Margin="0,0,0,8" Foreground="#1E293B"/>
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="單檔大小上限：" VerticalAlignment="Center" Foreground="#334155" Margin="0,0,8,0"/>
-                    <ComboBox x:Name="cmbMaxSize" Width="190" Height="30" VerticalContentAlignment="Center">
-                        <ComboBoxItem Content="不限制單檔大小" Tag="0"/>
-                        <ComboBoxItem Content="超過 100 MB 不同步" Tag="100"/>
-                        <ComboBoxItem Content="超過 500 MB 不同步" Tag="500"/>
-                        <ComboBoxItem Content="超過 1 GB (1024 MB) 不同步" Tag="1024"/>
-                    </ComboBox>
+            <TabItem Padding="14,6">
+                <TabItem.Header>
+                    <TextBlock Text="設定匯出 / 匯入" FontWeight="SemiBold"/>
+                </TabItem.Header>
+                <StackPanel Margin="14">
+                    <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="16,14" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="匯出設定（換電腦或備份用）" FontWeight="Bold" FontSize="14" Foreground="#0F172A" Margin="0,0,0,6"/>
+                            <TextBlock TextWrapping="Wrap" Foreground="#475569" FontSize="12" LineHeight="18" Margin="0,0,0,10">
+                                將目前所有的同步組別（名稱、路徑、同步方向）與安全排除規則匯出成 JSON 檔案，方便帶到實驗室電腦或新筆電還原使用。
+                            </TextBlock>
+                            <Border Background="#ECFDF5" BorderBrush="#A7F3D0" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,12">
+                                <TextBlock Text="安全提醒：匯出的檔案「不會」包含 Google 帳號密碼、OAuth 憑證或任何登入 Token。" Foreground="#065F46" FontSize="12" TextWrapping="Wrap"/>
+                            </Border>
+                            <Button x:Name="btnExportSettings" Content="匯出設定檔 (.json)..." Height="36" Padding="16,0" HorizontalAlignment="Left"
+                                    Background="#2563EB" Foreground="White" BorderThickness="0" FontWeight="SemiBold" Cursor="Hand"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="16,14">
+                        <StackPanel>
+                            <TextBlock Text="匯入設定（從其他電腦還原）" FontWeight="Bold" FontSize="14" Foreground="#0F172A" Margin="0,0,0,6"/>
+                            <TextBlock TextWrapping="Wrap" Foreground="#475569" FontSize="12" LineHeight="18" Margin="0,0,0,12">
+                                讀取先前匯出的設定檔，自動套用所有組別與排除規則（不會更動硬碟檔案與 Google 登入狀態；匯入後請記得確認各組別的本機路徑是否正確）。
+                            </TextBlock>
+                            <Button x:Name="btnImportSettings" Content="選擇並匯入設定檔 (.json)..." Height="36" Padding="16,0" HorizontalAlignment="Left"
+                                    Background="White" BorderBrush="#CBD5E1" Foreground="#1E293B" FontWeight="SemiBold" Cursor="Hand"/>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
-            </StackPanel>
-        </Border>
-
-        <!-- Section 3: Custom Rules -->
-        <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,12">
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                </Grid.RowDefinitions>
-                <TextBlock Grid.Row="0" Text="自訂排除規則（每行一條，例：*.iso 或 舊資料/**）" FontWeight="Bold" Foreground="#0F172A" Margin="0,0,0,6"/>
-                <TextBox x:Name="txtCustomFilters" Grid.Row="1" AcceptsReturn="True" TextWrapping="NoWrap"
-                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
-                         FontFamily="Consolas, Microsoft JhengHei UI" FontSize="12" Padding="8"
-                         BorderBrush="#CBD5E1" Background="#F8FAFC"/>
-            </Grid>
-        </Border>
+            </TabItem>
+        </TabControl>
 
         <!-- Footer -->
-        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
             <Button x:Name="btnFilterCancel" Content="取消" Width="90" Height="34" Margin="0,0,8,0"
                     Background="White" BorderBrush="#CBD5E1" Foreground="#334155" IsCancel="True" Cursor="Hand"/>
             <Button x:Name="btnFilterSave" Content="儲存設定" Width="110" Height="34"
@@ -1063,27 +1404,32 @@ try {
         $chkDev      = $fDlg.FindName("chkPresetDev")
         $cmbSize     = $fDlg.FindName("cmbMaxSize")
         $tbCustom    = $fDlg.FindName("txtCustomFilters")
+        $btnExport   = $fDlg.FindName("btnExportSettings")
+        $btnImport   = $fDlg.FindName("btnImportSettings")
         $btnSaveF    = $fDlg.FindName("btnFilterSave")
         $btnCancelF  = $fDlg.FindName("btnFilterCancel")
 
-        $chkMaxDel.IsChecked = ($script:Settings.MaxDeleteLimit -gt 0)
-        $tbMaxDel.Text       = if ($script:Settings.MaxDeleteLimit -gt 0) { [string]$script:Settings.MaxDeleteLimit } else { "10" }
-        $tbMaxDel.IsEnabled  = [bool]$chkMaxDel.IsChecked
-        $chkBackup.IsChecked = [bool]$script:Settings.BackupLocalOnDownload
-        $chkOffice.IsChecked = [bool]$script:Settings.FilterPresets.OfficeTemp
-        $chkSystem.IsChecked = [bool]$script:Settings.FilterPresets.SystemJunk
-        $chkVideos.IsChecked = [bool]$script:Settings.FilterPresets.Videos
-        $chkDev.IsChecked    = [bool]$script:Settings.FilterPresets.DevDirs
-        $tbCustom.Text       = [string]$script:Settings.CustomFilters
+        $syncFilterControlsFromSettings = {
+            $chkMaxDel.IsChecked = ($script:Settings.MaxDeleteLimit -gt 0)
+            $tbMaxDel.Text       = if ($script:Settings.MaxDeleteLimit -gt 0) { [string]$script:Settings.MaxDeleteLimit } else { "10" }
+            $tbMaxDel.IsEnabled  = [bool]$chkMaxDel.IsChecked
+            $chkBackup.IsChecked = [bool]$script:Settings.BackupLocalOnDownload
+            $chkOffice.IsChecked = [bool]$script:Settings.FilterPresets.OfficeTemp
+            $chkSystem.IsChecked = [bool]$script:Settings.FilterPresets.SystemJunk
+            $chkVideos.IsChecked = [bool]$script:Settings.FilterPresets.Videos
+            $chkDev.IsChecked    = [bool]$script:Settings.FilterPresets.DevDirs
+            $tbCustom.Text       = [string]$script:Settings.CustomFilters
 
-        $targetTag = [string]$script:Settings.MaxFileSizeMB
-        $cmbSize.SelectedIndex = 0
-        for ($i = 0; $i -lt $cmbSize.Items.Count; $i++) {
-            if ([string]$cmbSize.Items[$i].Tag -eq $targetTag) {
-                $cmbSize.SelectedIndex = $i
-                break
+            $targetTag = [string]$script:Settings.MaxFileSizeMB
+            $cmbSize.SelectedIndex = 0
+            for ($i = 0; $i -lt $cmbSize.Items.Count; $i++) {
+                if ([string]$cmbSize.Items[$i].Tag -eq $targetTag) {
+                    $cmbSize.SelectedIndex = $i
+                    break
+                }
             }
         }
+        & $syncFilterControlsFromSettings
 
         $chkMaxDel.Add_Checked({ $tbMaxDel.IsEnabled = $true })
         $chkMaxDel.Add_Unchecked({ $tbMaxDel.IsEnabled = $false })
@@ -1093,6 +1439,121 @@ try {
                 New-Item -ItemType Directory -Force -Path $script:BackupRoot | Out-Null
             }
             Start-Process "explorer.exe" -ArgumentList (Format-CliArg $script:BackupRoot) | Out-Null
+        })
+
+        $btnExport.Add_Click({
+            $sfd = New-Object System.Windows.Forms.SaveFileDialog
+            $sfd.Title = "匯出組別與排除設定（不含 Google 憑證）"
+            $sfd.Filter = "JSON 設定檔 (*.json)|*.json"
+            $sfd.FileName = "gdrive-sync-settings.json"
+            $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($fDlg)).Handle
+            $win32Owner = New-Object GDriveSyncWin32.Win32WindowOwner($hwnd)
+            if ($sfd.ShowDialog($win32Owner) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+
+            try {
+                $profilesExport = @()
+                foreach ($p in $script:Settings.Profiles) {
+                    $profilesExport += [ordered]@{
+                        Name       = [string]$p.Name
+                        LocalPath  = [string]$p.LocalPath
+                        RemotePath = ([string]$p.RemotePath).Trim().Trim('/', '\')
+                        SyncMode   = [string]$p.SyncMode
+                    }
+                }
+                $exportObj = [ordered]@{
+                    ExportVersion         = 1
+                    ExportedAt            = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                    ActiveProfile         = [string]$script:Settings.ActiveProfile
+                    MaxDeleteLimit        = [int]$script:Settings.MaxDeleteLimit
+                    BackupLocalOnDownload = [bool]$script:Settings.BackupLocalOnDownload
+                    MaxFileSizeMB         = [int]$script:Settings.MaxFileSizeMB
+                    FilterPresets         = [ordered]@{
+                        OfficeTemp = [bool]$script:Settings.FilterPresets.OfficeTemp
+                        SystemJunk = [bool]$script:Settings.FilterPresets.SystemJunk
+                        Videos     = [bool]$script:Settings.FilterPresets.Videos
+                        DevDirs    = [bool]$script:Settings.FilterPresets.DevDirs
+                    }
+                    CustomFilters         = [string]$script:Settings.CustomFilters
+                    Profiles              = $profilesExport
+                }
+                $json = $exportObj | ConvertTo-Json -Depth 5
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::WriteAllText($sfd.FileName, $json + [Environment]::NewLine, $utf8NoBom)
+                Show-MsgBox -Message "已成功匯出設定至：`r`n$($sfd.FileName)`r`n`r`n（此檔案僅包含組別與排除規則，未含任何帳號密碼或憑證）" -Title "匯出完成" -Icon Information -OwnerWindow $fDlg | Out-Null
+                Append-LogLine "已匯出組別與安全設定至：$($sfd.FileName)"
+            } catch {
+                Show-MsgBox -Message "匯出失敗：$($_.Exception.Message)" -Title "匯出錯誤" -Icon Error -OwnerWindow $fDlg | Out-Null
+            }
+        })
+
+        $btnImport.Add_Click({
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog
+            $ofd.Title = "選擇要匯入的設定檔（.json）"
+            $ofd.Filter = "JSON 設定檔 (*.json)|*.json"
+            $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($fDlg)).Handle
+            $win32Owner = New-Object GDriveSyncWin32.Win32WindowOwner($hwnd)
+            if ($ofd.ShowDialog($win32Owner) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+
+            try {
+                $raw = [System.IO.File]::ReadAllText($ofd.FileName, [System.Text.Encoding]::UTF8)
+                $imp = $raw | ConvertFrom-Json
+                if ($null -eq $imp -or $null -eq $imp.Profiles -or @($imp.Profiles).Count -lt 1) {
+                    Show-MsgBox -Message "此設定檔格式不正確或未包含任何同步組別。" -Title "無法匯入" -Icon Warning -OwnerWindow $fDlg | Out-Null
+                    return
+                }
+
+                $newList = New-Object System.Collections.ArrayList
+                foreach ($item in @($imp.Profiles)) {
+                    $pName = if ($item.Name) { ([string]$item.Name).Trim() } else { "預設組別" }
+                    $rPath = if ($null -ne $item.RemotePath) { (([string]$item.RemotePath).Trim().Trim('/', '\')) -replace '\\', '/' } else { "" }
+                    if (-not [string]::IsNullOrEmpty($rPath) -and -not (Test-SafeRemotePath $rPath)) {
+                        Show-MsgBox -Message "組別「$pName」包含不安全的雲端路徑字元，已中止匯入。" -Title "無法匯入" -Icon Warning -OwnerWindow $fDlg | Out-Null
+                        return
+                    }
+                    $lPath = if ($item.LocalPath) { [string]$item.LocalPath } else { Join-Path ([Environment]::GetFolderPath("Desktop")) $pName }
+                    $sMode = [string]$item.SyncMode
+                    if ($sMode -notin @("upload", "download")) { $sMode = "upload" }
+                    $null = $newList.Add([PSCustomObject]@{
+                        Name            = $pName
+                        LocalPath       = $lPath
+                        RemotePath      = $rPath
+                        SyncMode        = $sMode
+                        LastSyncTime    = ""
+                        LastSyncMode    = ""
+                        LastSyncMachine = ""
+                    })
+                }
+
+                $ans = Show-MsgBox -Message "此檔案包含 $($newList.Count) 個同步組別與安全排除規則。`r`n匯入將覆蓋目前的組別與規則設定（不會影響 Google 帳號登入狀態與硬碟檔案），確定要匯入嗎？" -Title "確認匯入設定" -Buttons YesNo -Icon Question -OwnerWindow $fDlg
+                if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
+
+                $script:Settings.Profiles = $newList
+                if ($imp.ActiveProfile) {
+                    $script:Settings.ActiveProfile = [string]$imp.ActiveProfile
+                } else {
+                    $script:Settings.ActiveProfile = $newList[0].Name
+                }
+                if ($null -ne $imp.MaxDeleteLimit) { $script:Settings.MaxDeleteLimit = [int]$imp.MaxDeleteLimit }
+                if ($null -ne $imp.BackupLocalOnDownload) { $script:Settings.BackupLocalOnDownload = [bool]$imp.BackupLocalOnDownload }
+                if ($null -ne $imp.MaxFileSizeMB) { $script:Settings.MaxFileSizeMB = [int]$imp.MaxFileSizeMB }
+                if ($null -ne $imp.FilterPresets) {
+                    if ($null -ne $imp.FilterPresets.OfficeTemp) { $script:Settings.FilterPresets.OfficeTemp = [bool]$imp.FilterPresets.OfficeTemp }
+                    if ($null -ne $imp.FilterPresets.SystemJunk) { $script:Settings.FilterPresets.SystemJunk = [bool]$imp.FilterPresets.SystemJunk }
+                    if ($null -ne $imp.FilterPresets.Videos)     { $script:Settings.FilterPresets.Videos     = [bool]$imp.FilterPresets.Videos }
+                    if ($null -ne $imp.FilterPresets.DevDirs)    { $script:Settings.FilterPresets.DevDirs    = [bool]$imp.FilterPresets.DevDirs }
+                }
+                if ($null -ne $imp.CustomFilters) { $script:Settings.CustomFilters = [string]$imp.CustomFilters }
+
+                Save-Settings
+                Write-FiltersFile
+                & $syncFilterControlsFromSettings
+                Refresh-ProfileCombo
+                Load-ActiveProfileIntoUI
+                Append-LogLine "已成功匯入組別與設定（共 $($newList.Count) 個組別），並已套用至工具。"
+                Show-MsgBox -Message "設定匯入完成！提醒：若換了新電腦，記得確認各組別的本機資料夾路徑是否正確。" -Title "匯入完成" -Icon Information -OwnerWindow $fDlg | Out-Null
+            } catch {
+                Show-MsgBox -Message "讀取或解析設定檔失敗：$($_.Exception.Message)" -Title "匯入錯誤" -Icon Error -OwnerWindow $fDlg | Out-Null
+            }
         })
 
         $btnSaveF.Add_Click({
@@ -1217,7 +1678,7 @@ try {
                     <Button x:Name="btnSettings" Style="{StaticResource SecBtn}" Margin="0,0,8,0">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE713;" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="排除與安全設定" VerticalAlignment="Center"/>
+                            <TextBlock Text="設定" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
                     <Button x:Name="btnLogin" Style="{StaticResource SecBtn}" Margin="0,0,8,0">
@@ -1254,7 +1715,16 @@ try {
 
                 <!-- Profile Row -->
                 <TextBlock Grid.Row="0" Grid.Column="0" Text="同步組別：" Foreground="#475569" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,10"/>
-                <ComboBox x:Name="cmbProfiles" Grid.Row="0" Grid.Column="1" Height="34" Margin="0,0,8,10" VerticalContentAlignment="Center" Padding="8,4"/>
+                <Grid Grid.Row="0" Grid.Column="1" Margin="0,0,8,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="cmbProfiles" Grid.Column="0" Height="34" Margin="0,0,6,0" VerticalContentAlignment="Center" Padding="8,4"/>
+                    <Button x:Name="btnRenameProfile" Grid.Column="1" Style="{StaticResource SecBtn}" Width="34" Height="34" Padding="0" ToolTip="重新命名目前組別">
+                        <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE70F;" FontSize="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                    </Button>
+                </Grid>
                 <Button x:Name="btnAddProfile" Grid.Row="0" Grid.Column="2" Style="{StaticResource SecBtn}" Margin="0,0,8,10">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE710;" VerticalAlignment="Center" Margin="0,0,6,0"/>
@@ -1354,7 +1824,6 @@ try {
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
                     <Button x:Name="btnDryRun" Grid.Column="0" Style="{StaticResource SecBtn}" Height="38" Margin="0,0,8,0">
@@ -1378,15 +1847,7 @@ try {
                         </StackPanel>
                     </Button>
 
-                    <Button x:Name="btnBatchSync" Grid.Column="4" Style="{StaticResource SecBtn}" Height="38" Margin="0,0,8,0"
-                            ToolTip="依各組別設定的方向，依序同步全部組別">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8AB;" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                            <TextBlock Text="全部組別同步" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-
-                    <Button x:Name="btnShortcut" Grid.Column="5" Style="{StaticResource SecBtn}" Height="38">
+                    <Button x:Name="btnShortcut" Grid.Column="4" Style="{StaticResource SecBtn}" Height="38">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8A5;" VerticalAlignment="Center" Margin="0,0,6,0"/>
                             <TextBlock Text="桌面捷徑" VerticalAlignment="Center"/>
@@ -1472,6 +1933,7 @@ try {
     $btnLogout         = $window.FindName("btnLogout")
 
     $cmbProfiles       = $window.FindName("cmbProfiles")
+    $btnRenameProfile  = $window.FindName("btnRenameProfile")
     $btnAddProfile     = $window.FindName("btnAddProfile")
     $btnDeleteProfile  = $window.FindName("btnDeleteProfile")
     $txtLocalPath      = $window.FindName("txtLocalPath")
@@ -1489,7 +1951,6 @@ try {
     $btnRunSync        = $window.FindName("btnRunSync")
     $txtBtnRunSync     = $window.FindName("txtBtnRunSync")
     $btnStop           = $window.FindName("btnStop")
-    $btnBatchSync      = $window.FindName("btnBatchSync")
     $btnShortcut       = $window.FindName("btnShortcut")
 
     $pbSync            = $window.FindName("pbSync")
@@ -1624,11 +2085,11 @@ try {
         param([bool]$IsRunning)
         $btnDryRun.IsEnabled        = -not $IsRunning
         $btnRunSync.IsEnabled       = -not $IsRunning
-        $btnBatchSync.IsEnabled     = -not $IsRunning
         $btnSettings.IsEnabled      = -not $IsRunning
         $btnLogin.IsEnabled         = -not $IsRunning
         $btnLogout.IsEnabled        = -not $IsRunning
         $cmbProfiles.IsEnabled      = -not $IsRunning
+        $btnRenameProfile.IsEnabled = -not $IsRunning
         $btnAddProfile.IsEnabled    = -not $IsRunning
         $btnDeleteProfile.IsEnabled = (-not $IsRunning) -and ($script:Settings.Profiles.Count -gt 1)
         $btnBrowseLocal.IsEnabled   = -not $IsRunning
@@ -1859,8 +2320,6 @@ try {
             Update-RunSummary -ElapsedText $elapsed -ExitCode $exitCode
 
             if ($script:WasStoppedByUser) {
-                $script:BatchQueue.Clear()
-                $script:BatchTotal = 0
                 Append-LogLine "已由使用者手動中止同步。"
                 $txtLiveStatus.Text = "已由使用者手動中止"
                 $txtLiveStatus.Foreground = $brushAmberFg
@@ -1895,41 +2354,24 @@ try {
                 }
                 $txtLiveStatus.Foreground = $brushGreenFg
 
-                if ($script:BatchQueue.Count -gt 0) {
-                    $nextName = [string]$script:BatchQueue.Dequeue()
-                    $script:BatchDone++
-                    $script:Settings.ActiveProfile = $nextName
-                    Save-Settings
-                    Refresh-ProfileCombo
-                    Load-ActiveProfileIntoUI
-                    Append-LogLine "=== 批量同步（$($script:BatchDone)/$($script:BatchTotal)）：切換至組別「$nextName」 ==="
-                    Start-SyncJob -Action "run" -SkipConfirm
-                    return
-                } elseif ($script:BatchTotal -gt 0) {
-                    $doneCount = $script:BatchTotal
-                    $script:BatchTotal = 0
-                    $script:BatchDone  = 0
-                    Append-LogLine "全部 $doneCount 組資料夾同步皆已完成！"
-                    Show-DesktopToast -Title "全部組別同步完成" -Body "已完成共 $doneCount 組資料夾同步作業。" -IconType "Info"
-                } elseif ($script:CurrentAction -eq "run") {
+                if ($script:CurrentAction -eq "run") {
                     $pName = if ($activeP) { $activeP.Name } else { "資料夾" }
                     Show-DesktopToast -Title "同步完成（$pName）" -Body "傳輸/更新：$($script:StatCopy) 筆｜搬移：$($script:StatMove) 筆｜刪除：$($script:StatDelete) 筆" -IconType "Info"
                 }
             } else {
-                $wasBatch = ($script:BatchTotal -gt 0)
-                $script:BatchQueue.Clear()
-                $script:BatchTotal = 0
-                $script:BatchDone  = 0
                 Append-LogLine "執行結束（錯誤碼：$exitCode）。"
                 $txtLiveStatus.Text = "執行失敗（錯誤碼：$exitCode）"
                 $txtLiveStatus.Foreground = $brushRedFg
 
                 if ($logText -match "max delete|too many deletes") {
-                    Append-LogLine "提示：觸發大量刪除安全保護機制（單次刪除超過 $($script:Settings.MaxDeleteLimit) 筆已自動中止，避免誤刪）。請確認路徑正確，或至「排除與安全設定」調整上限。"
+                    Append-LogLine "提示：觸發大量刪除安全保護機制（單次刪除超過 $($script:Settings.MaxDeleteLimit) 筆已自動中止，避免誤刪）。請確認路徑正確，或至右上角「設定」調整上限。"
                 } elseif ($logText -match "token expired|invalid_grant|couldn't fetch token|401 Unauthorized") {
                     Append-LogLine "提示：Google 登入憑證已過期或失效，請點擊右上角「切換 / 重登帳號」重新授權。"
+                    if (Prompt-TokenExpiredRelogin) {
+                        Invoke-GoogleLoginFlow
+                    }
                 }
-                if ($wasBatch -or $script:CurrentAction -eq "run") {
+                if ($script:CurrentAction -eq "run") {
                     Show-DesktopToast -Title "同步未完成（錯誤碼：$exitCode）" -Body "請查看執行紀錄以了解詳細原因。" -IconType "Error"
                 }
             }
@@ -1985,6 +2427,15 @@ try {
         $mode = $script:CurrentMode
 
         if ($Action -eq "run" -and $mode -eq "upload" -and -not $SkipConfirm) {
+            $activeP = Get-ActiveProfile
+            if ($null -ne $activeP -and -not [string]::IsNullOrWhiteSpace($activeP.LastSyncMachine) -and ($activeP.LastSyncMachine -ne $env:COMPUTERNAME)) {
+                $machineWarn = Show-MsgBox -Message ("【換電腦防呆提醒】`r`n`r`n" +
+                    "此組別上次同步是在另一台電腦（$($activeP.LastSyncMachine)）於 $($activeP.LastSyncTime) 執行的！`r`n" +
+                    "如果您剛換到這台電腦（$env:COMPUTERNAME），直接執行「本機 → 雲端」可能會用這台電腦的舊檔案覆蓋掉雲端最新版。`r`n`r`n" +
+                    "確定不是要先執行「雲端 → 本機」下載最新版嗎？（按「否」可先切換方向或按「預覽變更」檢查）") `
+                    -Title "換電腦防呆提醒" -Buttons YesNo -Icon Warning
+                if ($machineWarn -ne [System.Windows.MessageBoxResult]::Yes) { return }
+            }
             $confirm = Show-MsgBox -Message ("您目前選擇的是【本機 → 雲端（以本機為準）】！`r`n`r`n" +
                 "• 本機新增、修改與搬移的資料 → 同步到雲端`r`n" +
                 "• 雲端有、本機已刪除的檔案 → 移入 Google 雲端垃圾桶`r`n`r`n" +
@@ -1995,7 +2446,7 @@ try {
             $confirm = Show-MsgBox -Message ("您目前選擇的是【雲端 → 本機（以雲端為準）】！`r`n`r`n" +
                 "• 雲端最新檔案與資料夾結構 → 下載同步到本機`r`n" +
                 "• 本機有、雲端沒有的檔案 → 從本機移除`r`n$bakHint`r`n`r`n" +
-                "確定要執行「雲端 → 本機」同步嗎？") -Title "確認下載同步" -Buttons YesNo -Icon Warning
+                "確定要執行「雲端 → 本機」同步嗎？") -Title "確認下載同步" -Buttons YesNo -Icon Question
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
         }
 
@@ -2117,6 +2568,25 @@ try {
         Load-ActiveProfileIntoUI
     })
 
+    $btnRenameProfile.Add_Click({
+        $p = Get-ActiveProfile
+        if ($null -eq $p) { return }
+        $oldName = $p.Name
+        $newName = Show-InputDialog -Title "重新命名組別" -Prompt "請輸入新的組別名稱：" -DefaultValue $oldName
+        if ([string]::IsNullOrWhiteSpace($newName) -or ($newName -ceq $oldName)) { return }
+        foreach ($existing in $script:Settings.Profiles) {
+            if (($existing -ne $p) -and ($existing.Name -eq $newName)) {
+                Show-MsgBox -Message "組別名稱「$newName」已存在。" -Title "重複名稱" -Icon Warning | Out-Null
+                return
+            }
+        }
+        $p.Name = $newName
+        $script:Settings.ActiveProfile = $newName
+        Save-Settings
+        Refresh-ProfileCombo
+        Append-LogLine "已將同步組別重新命名：「$oldName」→「$newName」"
+    })
+
     $btnDeleteProfile.Add_Click({
         if ($script:Settings.Profiles.Count -le 1) { return }
         $curr = $script:Settings.ActiveProfile
@@ -2188,12 +2658,22 @@ try {
             return
         }
 
+        if ($script:CloudFolderIdCache.ContainsKey($remotePath) -and -not [string]::IsNullOrWhiteSpace([string]$script:CloudFolderIdCache[$remotePath])) {
+            $cachedUrl = "https://drive.google.com/drive/folders/$($script:CloudFolderIdCache[$remotePath])"
+            Start-Process $cachedUrl | Out-Null
+            Append-LogLine "已開啟 Google 雲端網頁：$cachedUrl"
+            $txtLiveStatus.Text = "已開啟雲端網頁資料夾"
+            $txtLiveStatus.Foreground = $brushSlateFg
+            return
+        }
+
         $parts = $remotePath -split '/'
         $leafName = $parts[$parts.Length - 1]
         $parentPath = if ($parts.Length -gt 1) { ($parts[0..($parts.Length - 2)]) -join '/' } else { "" }
         $remoteParent = "$($script:Settings.RemoteName):$parentPath"
 
-        $script:WebTargetName = $leafName
+        $script:WebTargetName     = $leafName
+        $script:WebTargetFullPath = $remotePath
         $btnOpenCloud.IsEnabled = $false
         $txtLiveStatus.Text = "正在查詢 Google 雲端網頁連結..."
         $txtLiveStatus.Foreground = $brushBlueFg
@@ -2228,8 +2708,11 @@ try {
                         if ($code -eq 0 -and -not [string]::IsNullOrWhiteSpace($jsonText)) {
                             try {
                                 $items = $jsonText | ConvertFrom-Json
-                                foreach ($it in $items) {
+                                foreach ($it in @($items)) {
                                     if ($it.Name -eq $script:WebTargetName -and $it.ID) {
+                                        if (-not [string]::IsNullOrWhiteSpace($script:WebTargetFullPath)) {
+                                            $script:CloudFolderIdCache[$script:WebTargetFullPath] = [string]$it.ID
+                                        }
                                         $targetUrl = "https://drive.google.com/drive/folders/$($it.ID)"
                                         break
                                     }
@@ -2261,47 +2744,14 @@ try {
     $rbModeDownload.Add_Checked({ Update-ModeUI; Save-UIIntoActiveProfile })
 
     $btnLogin.Add_Click({
-        if (-not (Test-RcloneIntegrity)) {
-            Show-MsgBox -Message "rclone.exe 核心完整性驗證失敗，拒絕執行登入。" -Title "安全警告" -Icon Error | Out-Null
-            return
-        }
-        $creds = Show-LoginDialog
-        if ($null -eq $creds) { return }
-
-        $exeEsc  = $script:RcloneExe -replace "'", "''"
-        $confEsc = $script:RcloneConf -replace "'", "''"
-        $remEsc  = $script:Settings.RemoteName -replace "'", "''"
-
-        if (-not [string]::IsNullOrWhiteSpace($creds.ClientId)) {
-            $cidEsc  = $creds.ClientId -replace "'", "''"
-            $csecEsc = $creds.ClientSecret -replace "'", "''"
-            Append-LogLine "已開啟 Google 授權視窗（使用自訂 Client ID），請在瀏覽器完成登入並點擊「允許」..."
-            $createLine = "& '$exeEsc' config create '$remEsc' drive client_id='$cidEsc' client_secret='$csecEsc' --config '$confEsc'"
-        } else {
-            Append-LogLine "已開啟 Google 授權視窗（使用預設憑證），請在瀏覽器完成登入並點擊「允許」..."
-            $createLine = "& '$exeEsc' config create '$remEsc' drive --config '$confEsc'"
-        }
-
-        $psCmd = @"
-Write-Host '=== Google 雲端帳號綁定 ===' -ForegroundColor Cyan
-Write-Host '接下來將自動開啟瀏覽器進行 Google OAuth 登入，請登入您的帳號並點擊「允許」。'
-Write-Host ''
-& '$exeEsc' config delete '$remEsc' --config '$confEsc' 2>`$null
-$createLine
-Write-Host ''
-Write-Host '綁定程序已結束！請按 Enter 鍵關閉此視窗並回到同步工具。' -ForegroundColor Green
-Read-Host | Out-Null
-"@
-        $bytes = [System.Text.Encoding]::Unicode.GetBytes($psCmd)
-        $b64   = [Convert]::ToBase64String($bytes)
-        $script:ConfProtected = $false
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $b64" | Out-Null
+        Invoke-GoogleLoginFlow
     })
 
     $btnLogout.Add_Click({
         $ans = Show-MsgBox -Message "確定要登出並清除這台電腦上的 Google 登入憑證（rclone.conf）嗎？`r`n`r`n在實驗室或共用電腦使用完畢後執行此步驟可確保帳號安全。" -Title "確認登出並清除憑證" -Buttons YesNo -Icon Question
         if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
         SecureDelete-ConfFile
+        Clear-CloudFolderCache
         $script:ConfProtected = $false
         Update-AuthUI
         Append-LogLine "已安全清除本機 Google 授權憑證（rclone.conf）。"
@@ -2310,37 +2760,7 @@ Read-Host | Out-Null
     $btnDryRun.Add_Click({ Start-SyncJob -Action "dry-run" })
     $btnRunSync.Add_Click({ Start-SyncJob -Action "run" })
 
-    $btnBatchSync.Add_Click({
-        if ($script:Settings.Profiles.Count -lt 1) { return }
-        Save-UIIntoActiveProfile
-        $summaryLines = New-Object System.Collections.Generic.List[string]
-        foreach ($prof in $script:Settings.Profiles) {
-            $dirLabel = if ($prof.SyncMode -eq "download") { "雲端 → 本機" } else { "本機 → 雲端" }
-            $summaryLines.Add("• $($prof.Name)（$dirLabel）：$($prof.LocalPath) ↔ $($prof.RemotePath)")
-        }
-        $ans = Show-MsgBox -Message ("將依序同步以下共 $($script:Settings.Profiles.Count) 個組別：`r`n`r`n" +
-            ($summaryLines -join "`r`n") + "`r`n`r`n確定要開始全部同步嗎？") -Title "確認全部組別同步" -Buttons YesNo -Icon Question
-        if ($ans -ne [System.Windows.MessageBoxResult]::Yes) { return }
-
-        $script:BatchQueue.Clear()
-        foreach ($prof in $script:Settings.Profiles) {
-            $script:BatchQueue.Enqueue($prof.Name)
-        }
-        $script:BatchTotal = $script:BatchQueue.Count
-        $script:BatchDone  = 1
-        $first = [string]$script:BatchQueue.Dequeue()
-        $script:Settings.ActiveProfile = $first
-        Save-Settings
-        Refresh-ProfileCombo
-        Load-ActiveProfileIntoUI
-        Append-LogLine "=== 開始批量同步（1/$($script:BatchTotal)）：組別「$first」 ==="
-        Start-SyncJob -Action "run" -SkipConfirm
-    })
-
     $btnStop.Add_Click({
-        $script:BatchQueue.Clear()
-        $script:BatchTotal = 0
-        $script:BatchDone  = 0
         if ($null -ne $script:SyncProcess -and -not $script:SyncProcess.HasExited) {
             try {
                 $script:WasStoppedByUser = $true
